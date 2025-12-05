@@ -1,19 +1,46 @@
 
-# Simple Chatroom (Go + RPC)
+# Simple Chatroom (Go + RPC + Real-Time Broadcasting)
 
-![go](https://img.shields.io/badge/go-1.20-blue) ![status](https://img.shields.io/badge/status-development-yellow) ![docker-pulls](https://img.shields.io/docker/pulls/moazloaie/simple_chatroom?logo=docker)
+![go](https://img.shields.io/badge/go-1.25-blue) ![status](https://img.shields.io/badge/status-development-yellow) ![docker-pulls](https://img.shields.io/docker/pulls/moazloaie/simple_chatroom?logo=docker)
 
-A simple chatroom written in Go using the native `net/rpc` package for efficient client-server communication. The implementation keeps the latest 1000 messages in memory and enforces per-client history access (clients can only request their own messages).
+A real-time chatroom written in Go using the native `net/rpc` package for efficient client-server communication and Go concurrency primitives (goroutines, channels, and mutexes) for message broadcasting. The implementation keeps the latest 1000 messages in memory and broadcasts all messages to connected clients in real-time.
+
+## Architecture
+
+### Before: Pull-Based Model
+
+Clients had to explicitly request history via RPC calls to see messages. No real-time awareness of other users or their messages.
+
+### Now: Push-Based Real-Time Broadcasting
+
+- **Client Registry:** Server tracks all connected clients using a thread-safe map protected by `sync.Mutex`.
+- **Broadcast Channel:** Internal buffered channel (`chan *BroadcastMessage`) distributes messages to all clients.
+- **Per-Client Channels:** Each connected client has a dedicated goroutine-safe channel for receiving pushed messages.
+- **Background Broadcast Loop:** A dedicated goroutine processes all broadcast events and delivers them to client channels.
+- **Join/Leave Notifications:** When a client joins or leaves, all other clients are notified with `"User [username] joined"` and `"User [username] left"` messages.
+- **Message Broadcasting:** When any client sends a message, it is immediately broadcast to all other connected clients (no self-echo).
 
 ## Why net/rpc?
 
 Go's native RPC package provides type-safe, efficient communication between Go programs. It offers excellent performance, built-in concurrent handling of connections, and seamless integration with Go's type system.
 
+## Concurrency Model
+
+- **Goroutines:** Server spawns a new goroutine per RPC connection (via `rpc.ServeConn`). Clients listen for broadcasts in background goroutines.
+- **Channels:**
+  - `broadcastChan` (buffered, cap 100): Central channel for all broadcast events
+  - Per-client channels (buffered, cap 50): Each client has a dedicated channel for receiving messages
+- **Mutexes:**
+  - `mu sync.RWMutex`: Protects message storage and counters
+  - `clientsMu sync.Mutex`: Protects the client registry map for concurrent access
+  
+All shared state is properly synchronized to prevent race conditions and ensure thread-safety.
+
 ## Key Components
 
-- 📦 `pkg/chat` — core types and the `ChatService` implementation (`pkg/chat/api.go`). Thread-safe in-memory storage with automatic cleanup (keeps last 1000 messages).
-- 🖥️ `cmd/server` — RPC server implementation using Go's net/rpc package for efficient communication (`cmd/server/main.go`).
-- 🧑‍💻 `cmd/client` — interactive terminal client that connects via RPC and supports simple commands (`cmd/client/main.go`).
+- 📦 `pkg/chat` — core types and the `ChatService` implementation (`pkg/chat/api.go`). Features real-time broadcasting with goroutines and channels; thread-safe client registry with mutex; automatic message distribution loop.
+- 🖥️ `cmd/server` — RPC server implementation using Go's net/rpc package for efficient communication (`cmd/server/main.go`). Initializes broadcast infrastructure on startup.
+- 🧑‍💻 `cmd/client` — interactive terminal client that connects via RPC, joins the chat, and listens for real-time broadcast messages in a background goroutine (`cmd/client/main.go`).
 
 ## Quick Start (PowerShell)
 
@@ -52,6 +79,13 @@ Server flags:
     .\client.exe -server localhost:8080
     ```
 
+When you start a client, you will:
+
+1. Enter a username
+2. Receive confirmation that you joined (and all other clients are notified)
+3. See real-time messages from other clients as they type
+4. Be able to send messages that are instantly broadcast to others
+
 ## Usage
 
 ### Client Commands
@@ -59,45 +93,87 @@ Server flags:
 - **`/help`** — show help and available commands
 - **`/history [sinceID]`** — fetch your own messages. If `sinceID` omitted or `0`, returns all messages for your user.
 - **`/whoami`** — print current username
-- **`/exit`** — quit the client
-- Any other text — sent as a message from your username
+- **`/exit`** — quit the client (sends leave notification)
+- Any other text — sent as a message; instantly broadcast to all other connected clients
+
+### Real-Time Events
+
+When a client starts, all other clients see:
+
+```bash
+[System] User [username] joined
+```
+
+When a message is sent, all other clients see:
+
+```bash
+[[sender's username] [message text]
+```
+
+When a client exits, all other clients see:
+
+```bash
+[System] User [username] left
+```
 
 ### Server RPC Interface
 
-The server exposes two RPC methods:
+The server exposes the following RPC methods:
+
+#### ChatService.JoinChat
+
+- **Args:** `JoinChatArgs{ Username string }`
+- **Reply:** `JoinChatReply{ OK bool, Error string, ClientID string }`
+- **Effect:** Registers the client, assigns a unique `ClientID`, and broadcasts a join notification to all other clients.
+
+#### ChatService.LeaveChat
+
+- **Args:** `LeaveChatArgs{ ClientID string, Username string }`
+- **Reply:** `LeaveChatReply{ OK bool, Error string }`
+- **Effect:** Unregisters the client and broadcasts a leave notification to all other clients.
 
 #### ChatService.SendMessage
 
 - **Args:** `SendMessageArgs{ Author string, Text string }`
 - **Reply:** `SendMessageReply{ OK bool, Error string }`
+- **Effect:** Appends the message to history and broadcasts it to all other connected clients (not sent back to the sender).
 
-#### ChatService.GetHistory
+#### ChatService.ReceiveBroadcast
+
+- **Args:** `ReceiveBroadcastArgs{ ClientID string }`
+- **Reply:** `ReceiveBroadcastReply{ Message *BroadcastMessage }`
+- **Effect:** Blocks until a broadcast message is available for this client, then returns it. Used by clients in a listening goroutine.
+
+#### ChatService.GetHistory (legacy)
 
 - **Args:** `GetHistoryArgs{ Author string, SinceID int64 }`
 - **Reply:** `GetHistoryReply{ Messages []Message }`
+- **Effect:** Returns messages authored by the specified user (for backwards compatibility and manual history retrieval).
 
-where `Message` is:
+Where `BroadcastMessage` is:
 
 ```go
-type Message struct {
-    ID        int64     // unique message id
-    Author    string    // username
-    Text      string    // message body
+type BroadcastMessage struct {
+    Type      string    // "join", "leave", or "message"
+    ClientID  string    // sender's client ID
+    Username  string    // sender's username
+    Text      string    // message content or notification text
     Timestamp time.Time // server timestamp
 }
 ```
 
 ## Notes & Limitations
 
-- **In-memory storage:** Restarting the server clears the history.
-- **No authentication:** The server trusts the `Author` value provided by clients. For real deployments add authentication and server-side identity verification.
+- **In-memory storage:** Restarting the server clears the history and disconnects all clients.
+- **No authentication:** The server trusts the `Username` value provided by clients. For real deployments add authentication and server-side identity verification.
 - **CLI input cap:** The CLI enforces an ~8KB input cap per message; the server itself does not limit message size today.
+- **Channel buffer limits:** If a client is slow to receive messages, old broadcasts are dropped (logged as `BROADCAST_DROP`). Increase channel buffer sizes if needed.
 
 ## Project Files
 
-- **`pkg/chat/api.go`** — core types and `ChatService`
+- **`pkg/chat/api.go`** — core types and `ChatService` with real-time broadcasting
 - **`cmd/server/main.go`** — RPC server implementation
-- **`cmd/client/main.go`** — interactive client
+- **`cmd/client/main.go`** — interactive client with broadcast listener
 
 ## Docker ([Docker Hub Link](https://hub.docker.com/repository/docker/moazloaie/simple_chatroom/general))
 
@@ -159,9 +235,11 @@ docker run --rm -d -p 8080:8080 -v ${PWD}\data:/data --name simple_chatroom-serv
 
 ## Future Improvements
 
-- ✅ **Add unit tests** for `pkg/chat` (recommended)
+- ✅ **Real-time broadcasting** with goroutines, channels, and mutexes
+- ✅ **Join/leave notifications** for all connected clients
 - 🔐 **Add authentication** so clients can't impersonate each other
 - 💾 **Add persistence** so history survives restarts
+- 🧪 **Add unit tests** for `pkg/chat`
 
 ## License
 
